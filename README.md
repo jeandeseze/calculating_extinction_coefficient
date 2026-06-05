@@ -8,6 +8,8 @@ The standard lab rule "1 OD₂₆₀ = 40 µg/mL for RNA" is a rough average. 
 computes the sequence-specific value, which can range from ~27 to ~48 µg/mL per OD
 depending on base composition and secondary structure.
 
+This project was mostly vibecoded, I read all the code but it explains some strange decisions and multiple created functions.
+
 ---
 
 ## Usage
