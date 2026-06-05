@@ -1,0 +1,14 @@
+[project]
+name = "calculating-extinction-coefficient"
+version = "0.1.0"
+description = "Calculate RNA extinction coefficients with secondary structure correction"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "biopython>=1.80",
+    "viennarna>=2.7.2",
+]
+
+[project.scripts]
+rna-epsilon = "scripts.main:main"
+rna-batch = "scripts.batch_process:main"

@@ -1,0 +1,186 @@
+import argparse
+import functools
+import sys
+
+from Bio.Seq import Seq
+from Bio.SeqUtils import molecular_weight
+
+MONO = {"A": 15400, "C": 7200, "G": 11500, "U": 9900}
+
+DI = {
+    "AA": 27400, "AC": 21000, "AG": 25000, "AU": 24000,
+    "CA": 21000, "CC": 14200, "CG": 17800, "CU": 16200,
+    "GA": 25200, "GC": 17400, "GG": 21600, "GU": 21200,
+    "UA": 24600, "UC": 17200, "UG": 20000, "UU": 19600,
+}
+
+# Literature-based paired hypochromicity multipliers (Nwokeoji et al. 2017):
+#   ssRNA H factor = 1.22 → ε_folded = 0.820 × ε_sum
+#   dsRNA H factor = 1.48 → ε_ds = 0.676 × ε_sum
+#   Ratio ds/ss = 0.676/0.820 = 0.824
+# ATDBio / Cantor, Warshaw & Tinoco (1970) corroborates: h = 0.059×f_GC + 0.287×f_AT
+#   → 0.827 for 50% GC DNA duplex, in excellent agreement
+PAIRED_MULT = 0.82
+BOUNDARY_MULT = 0.90
+
+try:
+    import ViennaRNA
+
+    HAS_FOLD = True
+except ImportError:
+    HAS_FOLD = False
+
+
+@functools.lru_cache(maxsize=256)
+def fold_rna(sequence: str) -> tuple[str, float]:
+    fc = ViennaRNA.fold_compound(sequence)
+    structure, mfe = fc.mfe()
+    return structure, mfe
+
+
+def dinucleotide_state(structure: str, i: int) -> str:
+    s1 = structure[i]
+    s2 = structure[i + 1]
+    if s1 == "." and s2 == ".":
+        return "unpaired"
+    if s1 == "." or s2 == ".":
+        return "boundary"
+    return "paired"
+
+
+def nearest_neighbour_epsilon(seq_str: str) -> float:
+    n = len(seq_str)
+    if n == 1:
+        return MONO[seq_str[0]]
+    dinuc_sum = sum(DI[seq_str[i:i+2]] for i in range(n - 1))
+    internal_sum = sum(MONO[seq_str[i]] for i in range(1, n - 1))
+    return dinuc_sum - internal_sum
+
+
+def folded_epsilon(seq_str: str, structure: str) -> float:
+    n = len(seq_str)
+    if n == 1:
+        return MONO[seq_str[0]]
+    total = 0.0
+    for i in range(n - 1):
+        dinuc = seq_str[i:i+2]
+        state = dinucleotide_state(structure, i)
+        mult = {
+            "unpaired": 1.0,
+            "paired": PAIRED_MULT,
+            "boundary": BOUNDARY_MULT,
+        }[state]
+        total += DI[dinuc] * mult
+    if n > 2:
+        internal_sum = sum(MONO[seq_str[i]] for i in range(1, n - 1))
+        total -= internal_sum
+    return total
+
+
+def count_paired(structure: str) -> int:
+    return sum(1 for c in structure if c != ".")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Calculate the molar extinction coefficient of an RNA sequence"
+    )
+    parser.add_argument("sequence", nargs="?", help="RNA sequence (A/C/G/U)")
+    parser.add_argument(
+        "--no-fold", action="store_true",
+        help="Skip secondary structure prediction (assume single-stranded)"
+    )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="Show detailed breakdown"
+    )
+    args = parser.parse_args()
+
+    seq_str = args.sequence
+    if not seq_str:
+        seq_str = sys.stdin.read().strip()
+    if not seq_str:
+        parser.print_usage()
+        print("error: provide an RNA sequence as an argument or via stdin")
+        sys.exit(1)
+
+    seq_str = seq_str.upper().replace("T", "U")
+    for base in seq_str:
+        if base not in MONO:
+            print(f"error: invalid RNA base '{base}' in sequence")
+            sys.exit(1)
+
+    epsilon_nn = nearest_neighbour_epsilon(seq_str)
+    seq = Seq(seq_str)
+    mw = molecular_weight(seq, "RNA")
+
+    if args.no_fold or not HAS_FOLD:
+        structure = None
+        mfe = None
+        epsilon_folded = None
+    else:
+        try:
+            structure, mfe = fold_rna(seq_str)
+            epsilon_folded = folded_epsilon(seq_str, structure)
+        except Exception:
+            structure = None
+            mfe = None
+            epsilon_folded = None
+
+    print(f"Sequence   : {seq_str}")
+    print(f"Length     : {len(seq_str)} nt")
+
+    gc = sum(1 for b in seq_str if b in "GC")
+    print(f"GC content : {gc / len(seq_str):.1%}")
+
+    if structure is not None:
+        n_paired = count_paired(structure)
+        pct_paired = n_paired / len(seq_str)
+        print(f"Structure  : {structure}")
+        print(f"Paired     : {pct_paired:.1%}")
+        if mfe is not None:
+            print(f"MFE        : {mfe:.2f} kcal/mol")
+
+    print()
+    print(f"MW         : {mw:.2f} g/mol")
+
+    if epsilon_folded is not None:
+        delta = (epsilon_folded - epsilon_nn) / epsilon_nn
+        print(f"ε (ss NN)  : {epsilon_nn:>10,.0f} M⁻¹·cm⁻¹")
+        print(f"ε (folded) : {epsilon_folded:>10,.0f} M⁻¹·cm⁻¹  ({delta:+.1%})")
+        print(f"1 OD (ss)  : {mw * 1000 / epsilon_nn:>8.2f} µg/mL")
+        print(f"1 OD (fold): {mw * 1000 / epsilon_folded:>8.2f} µg/mL")
+    else:
+        print(f"ε₂₆₀       : {epsilon_nn:>10,.0f} M⁻¹·cm⁻¹")
+        print(f"1 OD₂₆₀    : {mw * 1000 / epsilon_nn:>8.2f} µg/mL")
+
+    print(f"40 µg/mL   : {40 * (epsilon_folded or epsilon_nn) / (mw * 1000):.4f} OD₂₆₀")
+
+    if not HAS_FOLD and not args.no_fold:
+        print()
+        print("note: ViennaRNA not available. Install with: uv add viennarna")
+        print("      Falling back to single-stranded nearest-neighbour ε.")
+
+    if args.verbose and len(seq_str) > 1:
+        print("\nNearest-neighbour breakdown:")
+        for i in range(len(seq_str) - 1):
+            d = seq_str[i:i+2]
+            label = f"  {d}"
+            if structure:
+                state = dinucleotide_state(structure, i)
+                mult = {
+                    "unpaired": 1.0,
+                    "paired": PAIRED_MULT,
+                    "boundary": BOUNDARY_MULT,
+                }[state]
+                label += f"  [{state[0].upper()}] {DI[d]:>5} × {mult}"
+            else:
+                label += f"  {DI[d]:>5}"
+            print(label)
+        if len(seq_str) > 2:
+            print("Minus internal mononucleotides:")
+            for i in range(1, len(seq_str) - 1):
+                print(f"  -{seq_str[i]}  {MONO[seq_str[i]]:>5}")
+
+
+if __name__ == "__main__":
+    main()
